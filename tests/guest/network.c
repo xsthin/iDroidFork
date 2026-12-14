@@ -21,7 +21,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
+enum { ip_out_if = 0x25e0, ip_dontfrag = 28 };  // Darwin private IP_OUT_IF / IP_DONTFRAG
 
 // Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
 // The iOS SDK omits the routing headers. No external connection is required.
@@ -346,11 +346,16 @@ static int datagram(struct sockaddr* addr) {
   socklen_t size = addr->sa_len;
   if (fd < 0 || bind(fd, addr, size) || getsockname(fd, addr, &size)) { perror("bind"); return 1; }
   if (addr->sa_family == AF_INET) {
-    int index = -1, tos = 0x20, actual = 0;
+    int index = -1, tos = 0x20, actual = 0, dontfrag = 1;
     socklen_t n = sizeof index;
     if (getsockopt(fd, IPPROTO_IP, ip_out_if, &index, &n) || index ||
         setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos) ||
-        getsockopt(fd, IPPROTO_IP, IP_TOS, &actual, &n) || actual != tos) return 1;
+        getsockopt(fd, IPPROTO_IP, IP_TOS, &actual, &n) || actual != tos ||
+        setsockopt(fd, IPPROTO_IP, ip_dontfrag, &dontfrag, sizeof dontfrag) ||
+        getsockopt(fd, IPPROTO_IP, ip_dontfrag, &actual, &n) || actual != 1) return 1;
+    dontfrag = 0;
+    if (setsockopt(fd, IPPROTO_IP, ip_dontfrag, &dontfrag, sizeof dontfrag) ||
+        getsockopt(fd, IPPROTO_IP, ip_dontfrag, &actual, &n) || actual != 0) return 1;
   }
   char buf[16];
   struct sockaddr_storage from;

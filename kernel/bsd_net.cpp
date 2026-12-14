@@ -1199,6 +1199,58 @@ bool loopback(const sockaddr_storage& ss) {
   return true;  // not an Internet socket: nothing arrives from outside
 }
 
+struct NetRouteDiag {
+  uint32_t source = 0;
+  uint32_t gateway = 0;
+  bool published = false;
+  bool has_default = false;
+};
+
+NetRouteDiag net_route_diag(uint32_t source) {
+  NetRouteDiag route;
+  route.source = source;
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  FILE* f = fopen(file, "rb");
+  if (!f) return route;
+  uint32_t entry[4];
+  while (fread(entry, sizeof entry, 1, f) == 1) {
+    if (entry[0] != source) continue;
+    route.published = true;
+    route.gateway = entry[2];
+    route.has_default = entry[3] != 0;
+    break;
+  }
+  fclose(f);
+  return route;
+}
+
+void format_ipv4(uint32_t address, char* out, size_t cap) {
+  if (!address) {
+    snprintf(out, cap, "none");
+    return;
+  }
+  if (!inet_ntop(AF_INET, &address, out, cap)) snprintf(out, cap, "?");
+}
+
+void format_endpoint(const sockaddr_storage& addr, socklen_t len, char* out, size_t cap) {
+  char ip[INET6_ADDRSTRLEN];
+  if (addr.ss_family == AF_INET && len >= sizeof(sockaddr_in)) {
+    const auto& in = reinterpret_cast<const sockaddr_in&>(addr);
+    if (!inet_ntop(AF_INET, &in.sin_addr, ip, sizeof ip)) snprintf(ip, sizeof ip, "?");
+    snprintf(out, cap, "%s:%u", ip, ntohs(in.sin_port));
+  } else if (addr.ss_family == AF_INET6 && len >= sizeof(sockaddr_in6)) {
+    const auto& in6 = reinterpret_cast<const sockaddr_in6&>(addr);
+    if (!inet_ntop(AF_INET6, &in6.sin6_addr, ip, sizeof ip)) snprintf(ip, sizeof ip, "?");
+    snprintf(out, cap, "[%s]:%u", ip, ntohs(in6.sin6_port));
+  } else {
+    snprintf(out, cap, "unavailable");
+  }
+}
+
+std::atomic<uint32_t> g_connect_diag_count{0};
+std::atomic<uint32_t> g_necp_diag_count{0};
+
 // Listening sockets take connections from inside the device only. The firmware's launchd
 // listens for lockdownd (62078) and remote pairing on every interface; on the Android device
 // that would put them on its Wi-Fi. Bound to the loopback interface where the host allows it
@@ -1240,6 +1292,41 @@ Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
+  if (log_on(Log::kMissing) &&
+      (dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6) &&
+      !loopback(dst.storage)) {
+    uint32_t count = g_connect_diag_count.fetch_add(1, std::memory_order_relaxed);
+    if (count < 128) {
+      sockaddr_storage local{};
+      socklen_t local_len = sizeof local;
+      bool have_local = getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_len) == 0;
+      char remote_text[INET6_ADDRSTRLEN + 16], local_text[INET6_ADDRSTRLEN + 16];
+      char source_text[INET_ADDRSTRLEN], gateway_text[INET_ADDRSTRLEN];
+      format_endpoint(dst.storage, dst.len, remote_text, sizeof remote_text);
+      if (have_local) format_endpoint(local, local_len, local_text, sizeof local_text);
+      else snprintf(local_text, sizeof local_text, "unavailable");
+      NetRouteDiag route = net_route_diag(net_ipv4_source());
+      format_ipv4(route.source, source_text, sizeof source_text);
+      format_ipv4(route.gateway, gateway_text, sizeof gateway_text);
+      int type = 0;
+      socklen_t option_len = sizeof type;
+      getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &option_len);
+      int protocol = type == SOCK_STREAM ? IPPROTO_TCP :
+                     type == SOCK_DGRAM ? IPPROTO_UDP : 0;
+      const char* protocol_name = protocol == IPPROTO_TCP ? "TCP" :
+                                  protocol == IPPROTO_UDP ? "UDP" : "other";
+      ILOG(kMissing,
+           "netdiag connect pid=%d process=%s family=%s protocol=%s/%d type=%d remote=%s local=%s result=%d route_source=%s network_v4=%s default=%s gateway=%s",
+           proc::self_pid(), g_exe_path,
+           dst.storage.ss_family == AF_INET ? "AF_INET" : "AF_INET6", protocol_name, protocol, type,
+           remote_text, local_text, result.err, source_text,
+           route.published ? "matched" : "no-match",
+           route.has_default ? "yes" : "no",
+           route.has_default ? (route.gateway ? gateway_text : "direct") : "none");
+    } else if (count == 128) {
+      ILOG(kMissing, "netdiag connect: further external connection logs suppressed");
+    }
+  }
   return result;
 }
 
@@ -1492,6 +1579,19 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
+  } else if (level == IPPROTO_IP && opt == 28) {
+    int mode;
+    if (!get) {
+      int value;
+      if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+      if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+      // Darwin exposes a boolean; Linux selects whether IPv4 may fragment.
+      mode = value ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+      return host(setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &mode, sizeof mode));
+    }
+    socklen_t size = sizeof mode;
+    if (getsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &mode, &size)) return Sys::fail(d::err(errno));
+    return option_result(a, mode == IP_PMTUDISC_DO || mode == IP_PMTUDISC_PROBE ? 1 : 0);
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
   } else if (level == IPPROTO_TCP) {
@@ -1855,6 +1955,31 @@ Sys necp_action(const uint64_t* a) {
       memcpy(buf, out, n);
       c->read = true;
       result = Sys::ok(n);
+      if (log_on(Log::kMissing)) {
+        uint32_t count = g_necp_diag_count.fetch_add(1, std::memory_order_relaxed);
+        if (count < 128) {
+          char client[33], source[INET_ADDRSTRLEN], gateway[INET_ADDRSTRLEN];
+          static constexpr char hex[] = "0123456789abcdef";
+          for (size_t i = 0; i < sizeof c->id; ++i) {
+            client[i * 2] = hex[c->id[i] >> 4];
+            client[i * 2 + 1] = hex[c->id[i] & 0x0f];
+          }
+          client[32] = 0;
+          NetRouteDiag route = net_route_diag(state.source);
+          format_ipv4(route.source, source, sizeof source);
+          format_ipv4(route.gateway, gateway, sizeof gateway);
+          ILOG(kMissing,
+               "netdiag necp pid=%d process=%s action=%llu client=%s up=%d flags=0x%x policy=pass interface=%s index=%u source=%s network_v4=%s default=%s gateway=%s",
+               proc::self_pid(), g_exe_path, static_cast<unsigned long long>(action), client,
+               state.up, state.up ? 0x24 : 0, state.up ? "en0" : "none",
+               state.up ? kInterfaceIndex : 0, source,
+               route.published ? "matched" : "no-match",
+               route.has_default ? "yes" : "no",
+               route.has_default ? (route.gateway ? gateway : "direct") : "none");
+        } else if (count == 128) {
+          ILOG(kMissing, "netdiag necp: further path-result logs suppressed");
+        }
+      }
       break;
     }
     case 17: {  // ADD_FLOW
