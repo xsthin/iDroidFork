@@ -980,6 +980,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 // thread, as a new task with an empty port space that inherits the special ports.
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 trap::Sys fork() {
+  if (strncmp(self().path, "/var/containers/Bundle/Application/", 35) == 0 ||
+      strncmp(self().path, "/private/var/containers/Bundle/Application/", 43) == 0) {
+    return trap::Sys::fail(d::EPERM_);
+  }
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
