@@ -165,6 +165,10 @@ static void reply(struct Query* q) {
   size_t len = rcode ? kDnsHeader : (size_t)qend;
   uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
   uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
+  if (!rcode && type == 28 && qclass == 1) {
+    sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+    return;
+  }
   if (!rcode && type == 1 && qclass == 1 && name_len) {
     uint32_t addresses[16];
     size_t size = sizeof addresses;

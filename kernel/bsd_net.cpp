@@ -60,6 +60,9 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
+// Darwin IPPROTO_IP option numbers (XNU bsd/netinet/in.h).
+constexpr int kIpBoundIf = 25;
+constexpr int kIpDontFrag = 28;
 
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
@@ -1243,6 +1246,12 @@ Sys connect_socket(int fd, Address& dst) {
   return result;
 }
 
+bool external_ipv6(const Address& dst) {
+  if (dst.storage.ss_family != AF_INET6) return false;
+  const auto& sin6 = reinterpret_cast<const sockaddr_in6&>(dst.storage);
+  return !IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr);
+}
+
 // XNU truncates a socket option to the caller's buffer, including a zero-length
 // request. Use copyout for both objects: neither pointer need be aligned or writable.
 template <typename T>
@@ -1440,6 +1449,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     constexpr int kSoNetServiceType = 0x1116;
     constexpr int kSoNetSvcMarkingLevel = 0x1119;
     constexpr int kSoNecpListenUuid = 0x1120;
+    constexpr int kSoConnectionIdle = 0x1137;
     constexpr int kSoNoWakeFromSleep = 0x10000;
     constexpr int kSoNoApnFallbk = 0x20000;
     level = SOL_SOCKET;
@@ -1477,6 +1487,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoExtBkIdle:
       case kSoNetServiceType:
       case kSoNetSvcMarkingLevel:
+      case kSoConnectionIdle:
       case kSoNoWakeFromSleep:
       case kSoNoApnFallbk:
         if (!get) return Sys::ok();
@@ -1494,9 +1505,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
+  } else if (level == IPPROTO_IP && (opt == kIpBoundIf || opt == kIpDontFrag)) {
+    if (!get) return Sys::ok();
+    policy = true;
   } else if (level == IPPROTO_TCP) {
     if (opt == 1) opt = TCP_NODELAY;
     else if (opt == 0x106 || opt == 0x200 || opt == 0x201) {
+      if (opt != 0x201 && !get) return Sys::ok();
       int type;
       socklen_t size = sizeof type;
       if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
@@ -2327,6 +2342,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
+      if (!e && external_ipv6(dst)) e = d::err(ENETUNREACH);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
       if (!e && dst.storage.ss_family == AF_INET &&
@@ -2355,6 +2371,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_bind: case B_connect: case B_connect_nocancel: {
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
+      if (!e && n != B_bind && external_ipv6(addr)) e = d::err(ENETUNREACH);
       if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32) {
         if (a[2] >= 8 && vm::range_in_guest(a[1], 8)) {
           uint32_t ctl_id = 0;

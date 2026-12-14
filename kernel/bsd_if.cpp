@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -82,8 +83,9 @@ uint32_t gateway_to(uint32_t dest, uint32_t src, bool& routed) {
 // The same effective route as Network.framework's NECP path, including CLAT
 // and VPNs. The UDP connect sends no packet.
 uint32_t ipv4_source(uint32_t destination) {
+  static std::atomic<uint32_t> last_valid_ipv4{0};
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return 0;
+  if (fd < 0) return last_valid_ipv4.load(std::memory_order_relaxed);
   sockaddr_in dest{}, src{};
   dest.sin_family = AF_INET;
   dest.sin_port = htons(80);
@@ -92,7 +94,11 @@ uint32_t ipv4_source(uint32_t destination) {
   bool ok = !connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
             !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len);
   close(fd);
-  return ok ? src.sin_addr.s_addr : 0;
+  if (ok && src.sin_addr.s_addr) {
+    last_valid_ipv4.store(src.sin_addr.s_addr, std::memory_order_relaxed);
+    return src.sin_addr.s_addr;
+  }
+  return last_valid_ipv4.load(std::memory_order_relaxed);
 }
 
 NetIfInfo net_if_info() {
@@ -132,7 +138,7 @@ NetIfInfo net_if_info() {
     }
     freeifaddrs(list);
   }
-  if (!found) return {};
+  if (!found) return info;
   info.gateway = gateway_to(dest, info.addr, info.has_default);
   return info;
 }
